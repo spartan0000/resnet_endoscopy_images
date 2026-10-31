@@ -1,0 +1,5 @@
+path: D:/hyper-kvasir-segmented-images-extracted/image_segmentation/polyp_segmentation
+train: images/train
+val: images/val
+nc: 1
+names: ['polyp']
