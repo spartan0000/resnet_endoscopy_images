@@ -93,4 +93,108 @@ class CecumDataset(Dataset):
         return img, label
 
 
+def load_split():
+    exts = {".jpg", ".jpeg", ".png"}
+    paths = sorted(p for p in DATA_DIR.rglob("*") if p.suffix.lower() in exts)
+    labels = [int(p.parent.name == POSITIVE_CLASS) for p in paths]
+    return train_test_split(paths, labels, test_size=0.2, random_state=SPLIT_SEED, stratify=labels)
 
+
+#models
+
+def build_model(arch, pretrained=True):
+    if arch == "resnet50":
+        w = models.ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
+        m = models.resnet50(weights=w)
+        m.fc = nn.Sequential(nn.Linear(2048, 256), nn.ReLU(), nn.Dropout(0.5), nn.Linear(256, 1))
+        return m, m.fc, [m.layer4[1], m.layer4[2]]
+    if arch == "vit_b_16":
+        w = models.ViT_B_16_Weights.IMAGENET1K_V1 if pretrained else None
+        m = models.vit_b_16(weights=w)
+        m.heads.head = nn.Linear(768,1)
+        return m, m.heads, list(m.encoder.layers[-4:]) + [m.encoder.ln]
+
+    if arch == "deit_small":
+        import timm
+        m = timm.create_model("deit_small_patch16_224", pretrained=pretrained, num_classes=1)
+        return m, m.head, list(m.blocks[-1:]) + [m.norm]
+    raise ValueError(arch)
+
+def set_trainable(model, head, tail, pretrained):
+    if not pretrained: #randomly initialized model, train all layers 
+        return
+    for p in model.parameters(): #freezes all layers
+        p.requires_grad = False
+    for mod in tail + [head]: #unfreezes the last blocks that build_model returns plus final LayerNorm for the ViT or layer 4.1 and 4.2 for Resnet and adds the head
+        for p in mod.parameters():
+            p.requires_grad = True
+
+def set_train_mode(model):
+    """model.train() sets all layers to train mode, but we want to keep frozen Batchnorm layers from updating their running stats"""
+    #doesn't matter for ViT and DeiT since they use LayerNorm.  this is for Resnet and mostly for comparison since ViT and DeiT don't have batchnorm
+    model.train()
+    for m in model.modules():
+        if isinstance(m, nn.BatchNorm2d) and not any(p.requires_grad for p in m.parameters()):
+            m.eval()
+
+
+
+#Eval
+
+@torch.no_grad()
+def evaluate(model, loader, criterion, device, use_amp):
+    model.eval()
+    losses, probs, ys = [], [], []
+    for x, y in loader:
+        x, y = x.to(device), y.to(device)
+        with torch.amp.autocast(device_type=device,enabled=use_amp):
+            logits = model(x).squeeze(1)
+        losses.append(criterion(logits.float(), y).item() * len(y))
+        probs.append(torch.sigmoid(logits.float()).cpu())
+        ys.append(y.cpu())
+
+    probs, ys = torch.cat(probs).numpy(), torch.cat(ys).numpy()
+    pred = probs >= 0.5
+    pos, neg = ys == 1, ys == 0
+    return {
+        "loss": sum(losses) / len(ys),
+        "auc": float(roc_auc_score(ys, probs)),
+        "sensitivity": float(pred[pos].mean()),
+        "specificity": float((~pred[neg]).mean()),
+    }
+
+
+#main
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", default="vit_b_16", choices=list(PRETRAINED_LR))
+    ap.add_argument("--scratch", action="store_true", help="random init instead of ImageNet")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--epochs", type=int, default=EPOCHS)
+    ap.add_argument("--workers", type=int, default=4) #in Jupyter, set to 0 to avoid issues with multiprocessing
+    args = ap.parse_args()
+
+    pretrained = not args.scratch
+    tag = f"{args.arch}_{'pre' if pretrained else 'scratch'}_seed{args.seed}"
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda" 
+    print(f"{tag} using {device}")
+
+
+    #data
+
+    train_paths, val_paths, train_labels, val_labels = load_split()
+    train_tfm, val_tfm = make_transforms()
+
+    counts = np.bincount(train_labels)
+    sample_w = [1.0/counts[l] for l in train_labels]
+    sampler = WeightedRandomSampler(sample_w, num_samples=len(train_labels), replacement=True)
+    
