@@ -197,4 +197,30 @@ def main():
     counts = np.bincount(train_labels)
     sample_w = [1.0/counts[l] for l in train_labels]
     sampler = WeightedRandomSampler(sample_w, num_samples=len(train_labels), replacement=True)
+    train_loader = DataLoader(CecumDataset(train_paths, train_labels, train_tfm), batch_size=BATCH_SIZE, sampler=sampler, num_workers=args.workers, pin_memory=use_amp)
+    val_loader = DataLoader(CecumDataset(val_paths, val_labels, val_tfm), batch_size=BATCH_SIZE, shuffle=False, num_workers=args.workers, pin_memory=use_amp)
+    print(f"train {len(train_paths)} (pos {counts[1]}), val {len(val_paths)} (pos {sum(val_labels)})")
+
+    #model and optimizer
+
+    model, head, tail = build_model(args.arch, pretrained=pretrained)
+    set_trainable(model, head, tail, pretrained=pretrained)
+    model.to(device)
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    print(f"trainable parameters: {n_train/1e6:.1f}M of {sum(p.numel() for p in model.parameters())/1e6:.1f}M total")
+
+    lr = PRETRAINED_LR[args.arch] if pretrained else SCRATCH_LR
+    head_ids = {id(p) for p in head.parameters()}
+    head_params = [p for p in model.parameters() if p.requires_grad and id(p) in head_ids]
+    body_params = [p for p in model.parameters() if p.requires_grad and id(p) not in head_ids]
+    mult = HEAD_LR_FACTOR if pretrained else 1
+    opt = torch.optim.AdamW([{"params": head_params, "lr":lr*mult}, {"params": body_params, "lr":lr}], weight_decay=WEIGHT_DECAY)
+    for g in opt.param_groups:
+        g["base_lr"] = g["lr"]
+    plateau = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=2)
+    scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
+    criterion = nn.BCEWithLogitsLoss()
+    warmup_steps = len(train_loader) * WARMUP_EPOCHS
+
     
