@@ -265,3 +265,7 @@ def main():
                 seed=args.seed, trainable_params=n_train)
         (OUTPUT_DIR / f"{tag}.json").write_text(json.dumps(best, indent=2))
         print("best:", best)
+
+
+if __name__ == "__main__":
+    main()
