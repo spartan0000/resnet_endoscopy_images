@@ -223,4 +223,45 @@ def main():
     criterion = nn.BCEWithLogitsLoss()
     warmup_steps = len(train_loader) * WARMUP_EPOCHS
 
-    
+    #train  
+    best, best_epoch, step = None, -1, 0
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    for epoch in range(args.epochs):
+        set_train_mode(model)
+        t0, run_loss = time.time(), 0
+        for x, y in train_loader:
+            if step < warmup_steps:
+                for g in opt.param_groups:
+                    g["lr"] = g["base_lr"] * (step+1) / warmup_steps
+                step += 1
+                x, y = x.to(device), y.to(device)
+                y_smooth = y * (1 - LABEL_SMOOTHING) + 0.5 * LABEL_SMOOTHING
+                opt.zero_grad(set_to_none=True)
+                with torch.autocast(device_type=device, enabled=use_amp):
+                    logits = model(x).squeeze(1)
+                loss = criterion(logits.float(), y_smooth)
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(opt)
+                scaler.update()
+                run_loss += loss.item() * len(y)
+
+            m = evaluate(model, val_loader, criterion, device, use_amp)
+            if step >= warmup_steps:
+                plateau.step(m["loss"])
+            print(f"ep {epoch+1:02d} train_loss {run_loss/len(train_paths):.4f} | val_loss {m['loss']:.4f} "
+              f"auc {m['auc']:.4f} sens {m['sensitivity']:.3f} spec {m['specificity']:.3f} "
+              f"| {time.time()-t0:.0f}s")
+
+
+            if best is None or m["auc"] > best:
+                best, best_epoch = m["auc"], epoch
+                torch.save(model.state_dict(), OUTPUT_DIR / f"{tag}_best.pt")
+            elif epoch + 1 - best_epoch >= PATIENCE:
+                print(f"Early stop at epoch {epoch+1} (best epoch {best_epoch+1})")
+                break
+        best.update(tag=tag, best_epoch=best_epoch, arch=args.arch, pretrained=pretrained,
+                seed=args.seed, trainable_params=n_train)
+        (OUTPUT_DIR / f"{tag}.json").write_text(json.dumps(best, indent=2))
+        print("best:", best)
